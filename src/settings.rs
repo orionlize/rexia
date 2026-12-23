@@ -371,9 +371,24 @@ pub enum FontSmoothing {
     Subpixel,
 }
 
+/// Which terminal provider server Rexia targets.
+///
+/// Linux additionally supports `foot` alongside `ghostty`. Currently Rexia connects to
+/// Rex servers using `ghostty-vt` snapshots; runtime switching to a `foot` backend is
+/// not wired up yet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalProvider {
+    #[default]
+    Ghostty,
+    Foot,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TerminalSettings {
+    /// Which terminal provider server to use (`ghostty`, or `foot` on Linux).
+    pub provider: TerminalProvider,
     /// Overrides the font found in the Ghostty config or fontconfig.
     pub font_family: Option<String>,
     pub font_size: Option<f32>,
@@ -448,6 +463,7 @@ impl TerminalSettings {
 impl Default for TerminalSettings {
     fn default() -> Self {
         Self {
+            provider: TerminalProvider::Ghostty,
             font_family: None,
             font_size: None,
             font_weight: None,
@@ -1168,6 +1184,7 @@ mod tests {
         assert_eq!(Settings::load(&path).unwrap(), Settings::default());
         let mut settings = Settings::default();
         settings.interface.sidebar = false;
+        settings.terminal.provider = TerminalProvider::Foot;
         settings.terminal.font_size = Some(13.);
         settings.hosts.push(HostConfig {
             id: "studio".into(),
@@ -1182,6 +1199,7 @@ mod tests {
         assert!(partial.interface.sidebar);
         assert_eq!(partial.interface.active_pane_opacity, 1.);
         assert_eq!(partial.interface.inactive_pane_opacity, 1.);
+        assert_eq!(partial.terminal.provider, TerminalProvider::Ghostty);
         assert_eq!(partial.hosts.len(), 1, "the local host is always there");
         std::fs::write(&path, "[notifications.done]\nsound = false\n").unwrap();
         let quiet = Settings::load(&path).unwrap();

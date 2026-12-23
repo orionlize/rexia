@@ -864,6 +864,7 @@ impl Workspace {
         let inertial_scrolling = self.settings.terminal.inertial_scrolling;
         let smooth_resizing = self.settings.terminal.smooth_resizing;
         let anchor = self.settings.terminal.anchor;
+        let provider = self.settings.terminal.provider;
         let selection = self.settings.terminal.selection;
         let cursor_shader = self
             .settings
@@ -911,6 +912,7 @@ impl Workspace {
                     pane.anchor = anchor;
                     pane.selection = selection;
                     pane.cursor_shader = cursor_shader;
+                    pane.set_provider(provider, cx);
                     pane
                 });
                 let block = key.clone();

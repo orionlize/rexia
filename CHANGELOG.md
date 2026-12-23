@@ -7,6 +7,11 @@ and Rexia adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- With Foot 1.29, Rexia now shows existing sessions when it opens instead of
+  leaving the terminal on “Starting foot…”.
+
 ## [0.12.0] - 2026-12-22
 
 ### Added

@@ -235,6 +235,8 @@ pub struct TerminalState {
     default_cursor: Option<CursorShape>,
     /// The last frame's rows, for rows the terminal hasn't changed since.
     last_rows: LastRows,
+    /// Optional sink for raw VT output (used by the Linux `foot --server` provider).
+    raw_tap: Option<flume::Sender<Vec<u8>>>,
 }
 
 /// Rows of the last frame, by the terminal's identity for each, which stays with a row as
@@ -290,7 +292,44 @@ impl TerminalState {
             local_theme: None,
             default_cursor: None,
             last_rows: LastRows::default(),
+            raw_tap: None,
         })
+    }
+
+    /// Forward raw VT output to `tap` (and send the current screen as VT right away if
+    /// the snapshot is already restored).
+    pub fn set_raw_tap(&mut self, tap: Option<flume::Sender<Vec<u8>>>) -> Result<()> {
+        self.raw_tap = tap;
+        if let Some(bytes) = self.vt_snapshot()?
+            && let Some(tx) = &self.raw_tap
+            && tx.send(bytes).is_err()
+        {
+            self.raw_tap = None;
+        }
+        Ok(())
+    }
+
+    /// Export the current screen state as VT escape sequences for an external renderer.
+    pub fn vt_snapshot(&self) -> Result<Option<Vec<u8>>> {
+        let Some(terminal) = self.terminal.as_ref() else {
+            return Ok(None);
+        };
+        let mut formatter = ghostty_vt::fmt::Formatter::new(
+            terminal,
+            ghostty_vt::fmt::FormatterOptions::new()
+                .with_format(ghostty_vt::fmt::Format::Vt)
+                .with_palette(true)
+                .with_modes(true)
+                .with_scrolling_region(true)
+                .with_cursor(true)
+                .with_style(true)
+                .with_unwrap(false),
+        )?;
+        let formatted = formatter.format_alloc()?;
+        let mut out = Vec::with_capacity(formatted.len() + 16);
+        out.extend_from_slice(b"\x1b[2J\x1b[H");
+        out.extend_from_slice(&formatted);
+        Ok(Some(out))
     }
 
     /// Whether the server runs on this machine: image files programs name can be read.
@@ -367,6 +406,12 @@ impl TerminalState {
             if let Some((cols, rows, cell_width, cell_height)) = self.local_size {
                 self.reflow(cols, rows, cell_width, cell_height)?;
             }
+            if let Some(bytes) = self.vt_snapshot()?
+                && let Some(tx) = &self.raw_tap
+                && tx.send(bytes).is_err()
+            {
+                self.raw_tap = None;
+            }
             tail = rest;
             &tail[..]
         } else {
@@ -376,6 +421,11 @@ impl TerminalState {
         for part in self.parser.feed(bytes)? {
             match part {
                 Part::Output(output) => {
+                    if let Some(tx) = &self.raw_tap
+                        && tx.send(output.clone()).is_err()
+                    {
+                        self.raw_tap = None;
+                    }
                     let terminal = self.terminal.as_mut().expect("snapshot restored");
                     terminal.vt_write(&output);
                 }

@@ -558,6 +558,12 @@ pub struct TerminalPane {
     drawn_cursor: Option<CursorShape>,
     /// Text an input method is composing, shown at the cursor until it's committed.
     preedit: Option<String>,
+    /// Active terminal provider (`ghostty` or, on Linux, `foot`).
+    pub provider: crate::settings::TerminalProvider,
+    #[cfg(target_os = "linux")]
+    foot: Option<crate::ui::foot_pane::FootPane>,
+    #[cfg(target_os = "linux")]
+    _foot_poll: Option<gpui::Task<()>>,
     _blink_timer: gpui::Task<()>,
     /// Cached views of the grid's rows in bands, so an update repaints only the bands
     /// whose rows changed.
@@ -580,6 +586,75 @@ impl TerminalPane {
         }
     }
 
+    pub fn set_provider(
+        &mut self,
+        provider: crate::settings::TerminalProvider,
+        cx: &mut Context<Self>,
+    ) {
+        if self.provider == provider {
+            return;
+        }
+        self.provider = provider;
+        #[cfg(target_os = "linux")]
+        {
+            if provider == crate::settings::TerminalProvider::Foot {
+                let foot = crate::ui::foot_pane::FootPane::new();
+                let wake_rx = foot.wake_rx();
+                self.foot = Some(foot);
+                self._foot_poll = Some(cx.spawn(async move |this, cx| {
+                    loop {
+                        if wake_rx.recv_async().await.is_err() {
+                            break;
+                        }
+                        while wake_rx.try_recv().is_ok() {}
+                        let keep = this
+                            .update(cx, |pane, cx| {
+                                let cell_px = pane.cell.map_or((8, 16), |c| {
+                                    (
+                                        f32::from(c.width).round().max(1.) as u16,
+                                        f32::from(c.height).round().max(1.) as u16,
+                                    )
+                                });
+                                let host = pane.host.clone();
+                                let session_id = pane.session_id.clone();
+                                let block_id = pane.block_id.clone();
+                                let (changed, copied) = match pane.foot.as_mut() {
+                                    Some(foot) => {
+                                        let changed =
+                                            foot.drain_events(&host, &session_id, &block_id, cell_px);
+                                        (changed, foot.take_pending_copy())
+                                    }
+                                    None => return false,
+                                };
+                                if let Some(text) = copied {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                    if pane.selection.copy_animation {
+                                        pane.shine = Some(std::time::Instant::now());
+                                        pane.shines += 1;
+                                    }
+                                    cx.notify();
+                                } else if changed {
+                                    cx.notify();
+                                }
+                                true
+                            })
+                            .unwrap_or(false);
+                        if !keep {
+                            break;
+                        }
+                    }
+                }));
+            } else {
+                if let Some(image) = self.foot.take().and_then(|foot| foot.image()) {
+                    cx.defer(move |cx| cx.drop_image(image, None));
+                }
+                self._foot_poll = None;
+                self.requested = None;
+            }
+        }
+        cx.notify();
+    }
+
     pub fn new(
         host: HostHandle,
         session_id: String,
@@ -587,6 +662,13 @@ impl TerminalPane {
         font: TerminalFont,
         cx: &mut Context<Self>,
     ) -> Self {
+        #[cfg(target_os = "linux")]
+        cx.on_release(|pane, cx| {
+            if let Some(image) = pane.foot.as_ref().and_then(|foot| foot.image()) {
+                cx.drop_image(image, None);
+            }
+        })
+        .detach();
         Self {
             background_opacity: 1.,
             corners: Corners::default(),
@@ -640,6 +722,11 @@ impl TerminalPane {
             drawn_cursor: None,
             preedit: None,
             bands: Vec::new(),
+            provider: crate::settings::TerminalProvider::Ghostty,
+            #[cfg(target_os = "linux")]
+            foot: None,
+            #[cfg(target_os = "linux")]
+            _foot_poll: None,
             _blink_timer: cx.spawn(async move |this, cx| {
                 loop {
                     let Ok(interval) = this.read_with(cx, |pane, _| {
@@ -1290,6 +1377,40 @@ impl TerminalPane {
     }
 
     pub fn copy(&mut self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "linux")]
+        if self.provider == crate::settings::TerminalProvider::Foot {
+            let Some((store, app_id)) = self.foot.as_ref().and_then(|f| f.selection_source())
+            else {
+                return;
+            };
+            cx.spawn(async move |this, cx| {
+                let deadline =
+                    std::time::Instant::now() + std::time::Duration::from_millis(200);
+                let text = loop {
+                    let (_, text, pending) = store.selection_state(&app_id);
+                    if !pending || std::time::Instant::now() >= deadline {
+                        break text;
+                    }
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(2))
+                        .await;
+                };
+                if let Some(text) = text
+                    && !text.is_empty()
+                {
+                    cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(text)));
+                    let _ = this.update(cx, |pane, cx| {
+                        if pane.selection.copy_animation {
+                            pane.shine = Some(std::time::Instant::now());
+                            pane.shines += 1;
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
+            return;
+        }
         let Some(pane) = self.pane() else { return };
         cx.spawn(async move |this, cx| {
             if let Some(Some(text)) = pane.ask(PaneCommand::Copy).await
@@ -1478,6 +1599,8 @@ impl TerminalPane {
         }
         let Some(pane) = self.pane() else { return };
         match event.button {
+            MouseButton::Left
+                if self.provider == crate::settings::TerminalProvider::Foot => {}
             MouseButton::Left if event.modifiers.shift => {
                 pane.send(PaneCommand::SelectTo { x: at.0, y: at.1 });
                 self.selecting = true;
@@ -1913,6 +2036,10 @@ impl Render for TerminalPane {
         let frame = model.as_ref().and_then(|m| m.frame.clone());
         let copy_position = frame.as_ref().and_then(|frame| frame.copy_position);
         let focused = self.focus.is_focused(window);
+        #[cfg(target_os = "linux")]
+        if self.provider == crate::settings::TerminalProvider::Foot {
+            return self.render_foot(window, cx, theme, cell, focused, model.as_ref());
+        }
         let background = frame
             .as_ref()
             .map_or(color(theme.terminal.background), |f| color(f.bg));
@@ -2421,6 +2548,243 @@ impl Render for TerminalPane {
                         sized_elsewhere
                             .map(|(cols, rows)| sized_elsewhere_badge(cols, rows, &theme, cx)),
                     )
+                    .children(exit_code.map(|code| exited_badge(code, &theme))),
+            )
+            .children(notice.map(|text| {
+                div()
+                    .absolute()
+                    .bottom(px(8.))
+                    .right(px(8.))
+                    .px(px(8.))
+                    .py(px(4.))
+                    .rounded(theme.radius_small())
+                    .bg(theme.surface_high)
+                    .text_color(theme.text_muted)
+                    .text_size(px(12.))
+                    .font_family(theme.ui_font.clone())
+                    .child(text)
+            }))
+    }
+}
+
+impl TerminalPane {
+    #[cfg(target_os = "linux")]
+    fn render_foot(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        theme: Theme,
+        cell: CellSize,
+        focused: bool,
+        model: Option<&crate::rex::host::PaneModel>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let background = color(theme.terminal.background);
+        let opacity = self.background_opacity.clamp(0., 1.);
+        let corners = self.corners;
+        let entity = cx.entity();
+        let font = self.font.clone();
+        let padding = self.padding;
+        let status = model.map(|m| m.status.clone());
+        let exit_code = model.and_then(|m| m.exit_code);
+        let cell_px = (
+            f32::from(cell.width).round().max(1.) as u16,
+            f32::from(cell.height).round().max(1.) as u16,
+        );
+        if let Some(stale) = self.foot.as_mut().and_then(|foot| foot.present()) {
+            let _ = window.drop_image(stale);
+        }
+        let foot_image = self.foot.as_ref().and_then(|f| f.image());
+        let foot_error = self
+            .foot
+            .as_ref()
+            .and_then(|f| f.error().map(str::to_owned));
+        let notice = foot_error.or_else(|| match status {
+            Some(PaneStatus::Reconnecting(reason)) => Some(format!("Reconnecting · {reason}")),
+            Some(PaneStatus::Closed) => Some("This terminal closed on the server".to_owned()),
+            _ if foot_image.is_none() => Some("Starting foot…".to_owned()),
+            _ => None,
+        });
+        let focus_handle = self.focus.clone();
+        let grid = canvas(
+            {
+                let entity = entity.clone();
+                let theme = theme.clone();
+                move |bounds, window, cx| {
+                    let scale = window.scale_factor().max(1.);
+                    let width_px = (f32::from(bounds.size.width) * scale).round().max(32.) as u32;
+                    let height_px = (f32::from(bounds.size.height) * scale).round().max(32.) as u32;
+                    entity.update(cx, |pane, cx| {
+                        let snap = |v: Pixels| px((f32::from(v) * scale).round() / scale);
+                        pane.origin = point(
+                            snap(bounds.origin.x + padding.x),
+                            snap(bounds.origin.y + padding.y),
+                        );
+                        let host = pane.host.clone();
+                        let session_id = pane.session_id.clone();
+                        let block_id = pane.block_id.clone();
+                        if let Some(foot) = pane.foot.as_mut() {
+                            foot.set_surface_origin(bounds.origin, scale);
+                            if foot.sync(
+                                width_px,
+                                height_px,
+                                scale,
+                                &font,
+                                (padding.x, padding.y),
+                                &theme,
+                                focused,
+                                &host,
+                                &session_id,
+                                &block_id,
+                                cell_px,
+                            ) {
+                                cx.notify();
+                            }
+                        }
+                    });
+                }
+            },
+            move |bounds, (), window, cx| {
+                window.handle_input(
+                    &focus_handle,
+                    gpui::ElementInputHandler::new(bounds, entity.clone()),
+                    cx,
+                );
+                window.paint_quad(fill(bounds, background.opacity(opacity)).corner_radii(corners));
+                if let Some(image) = foot_image.clone() {
+                    let _ = window.paint_image(bounds, bounds, corners, image, 0, false);
+                }
+            },
+        )
+        .size_full();
+
+        div()
+            .id(SharedString::from(self.block_id.clone()))
+            .track_focus(&self.focus)
+            .key_context("Terminal")
+            .size_full()
+            .relative()
+            .overflow_hidden()
+            .cursor(gpui::CursorStyle::IBeam)
+            .on_key_down(cx.listener(|pane, event: &KeyDownEvent, window, cx| {
+                if pane.send_key(event, cx) {
+                    #[cfg(target_os = "linux")]
+                    if let Some(foot) = pane.foot.as_mut() {
+                        foot.disarm_copy_on_select();
+                    }
+                    cx.stop_propagation();
+                    window.dispatch_action(Box::new(HidePointer), cx);
+                }
+            }))
+            .on_action(cx.listener(|pane, _: &HidePointer, _, _| pane.pointer_hidden += 1))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|pane, event: &MouseDownEvent, window, cx| {
+                    let focus_only = !pane.has_focus(window) || event.first_mouse;
+                    let start_foot_pointer =
+                        !focus_only && !event.modifiers.control && !pane.in_copy_mode();
+                    #[cfg(target_os = "linux")]
+                    if let Some(foot) = pane.foot.as_mut() {
+                        foot.set_focused(true);
+                        foot.disarm_copy_on_select();
+                        if start_foot_pointer {
+                            foot.send_pointer_motion_at(event.position);
+                            foot.send_pointer_button(272, true);
+                            foot.set_left_pressed(true);
+                        }
+                    }
+                    pane.on_mouse_down(event, window, cx);
+                }),
+            )
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|pane, event: &MouseDownEvent, window, cx| {
+                    #[cfg(target_os = "linux")]
+                    if let Some(foot) = &pane.foot {
+                        foot.send_pointer_button(274, true);
+                    }
+                    pane.on_mouse_down(event, window, cx);
+                }),
+            )
+            .on_mouse_move(cx.listener(|pane, event: &MouseMoveEvent, window, cx| {
+                #[cfg(target_os = "linux")]
+                if let Some(foot) = &pane.foot {
+                    foot.send_pointer_motion_at(event.position);
+                }
+                pane.on_mouse_move(event, window, cx);
+            }))
+            .on_hover(cx.listener(|pane, hovered: &bool, _, cx| {
+                pane.pointer_over_grid = *hovered;
+                cx.notify();
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|pane, event: &MouseUpEvent, window, cx| {
+                    #[cfg(target_os = "linux")]
+                    if let Some(foot) = pane.foot.as_mut()
+                        && foot.take_left_pressed()
+                    {
+                        foot.send_pointer_motion_at(event.position);
+                        if pane.copy_on_select {
+                            foot.arm_copy_on_select();
+                        }
+                        foot.send_pointer_button(272, false);
+                    }
+                    pane.on_mouse_up(event, window, cx);
+                }),
+            )
+            .on_mouse_up(MouseButton::Right, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|pane, event: &MouseUpEvent, window, cx| {
+                    #[cfg(target_os = "linux")]
+                    if let Some(foot) = pane.foot.as_mut()
+                        && foot.take_left_pressed()
+                    {
+                        foot.send_pointer_motion_at(event.position);
+                        if pane.copy_on_select {
+                            foot.arm_copy_on_select();
+                        }
+                        foot.send_pointer_button(272, false);
+                    }
+                    pane.on_mouse_up(event, window, cx);
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Middle,
+                cx.listener(|pane, event: &MouseUpEvent, window, cx| {
+                    #[cfg(target_os = "linux")]
+                    if let Some(foot) = &pane.foot {
+                        foot.send_pointer_button(274, false);
+                    }
+                    pane.on_mouse_up(event, window, cx);
+                }),
+            )
+            .on_scroll(cx.listener(|pane, event: &ScrollEvent, window, cx| {
+                #[cfg(target_os = "linux")]
+                if let Some(foot) = &pane.foot {
+                    let scale = foot.surface_scale();
+                    let (vx, vy) = match event.delta {
+                        ScrollDelta::Lines(d) => (f64::from(d.x) * -15., f64::from(d.y) * -15.),
+                        ScrollDelta::Pixels(d) => (
+                            -f64::from(f32::from(d.x)) * scale,
+                            -f64::from(f32::from(d.y)) * scale,
+                        ),
+                    };
+                    foot.send_pointer_axis(vy, vx);
+                }
+                pane.on_scroll(event, window, cx);
+            }))
+            .child(grid)
+            .child(
+                div()
+                    .absolute()
+                    .top(px(8.))
+                    .right(px(8.))
+                    .flex()
+                    .flex_col()
+                    .items_end()
+                    .gap(px(4.))
                     .children(exit_code.map(|code| exited_badge(code, &theme))),
             )
             .children(notice.map(|text| {

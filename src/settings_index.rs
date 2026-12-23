@@ -60,6 +60,8 @@ pub fn group(path: &str) -> &'static str {
             "resizing"
         } else if field == "app_links" {
             "links"
+        } else if field == "provider" {
+            "provider"
         } else if field == "startup_command" {
             "shell"
         } else if field == "prefer_generated_titles" {
@@ -329,6 +331,7 @@ const NAMES: &[(&str, &str, &str)] = &[
         "prefer-generated-titles",
         "Prefer generated titles",
     ),
+    ("terminal.provider", "provider", "Provider"),
     (
         "terminal.startup_command",
         "startup-command",
@@ -524,7 +527,8 @@ pub fn entries() -> Vec<Entry> {
 pub fn settings_only(path: &str) -> bool {
     matches!(
         path,
-        "terminal.startup_command"
+        "terminal.provider"
+            | "terminal.startup_command"
             | "terminal.app_links"
             | "rex_location"
             | "ssh_agent"
@@ -613,6 +617,13 @@ pub fn choices(path: &str) -> Vec<Value> {
         ],
         "terminal.text_styles" => &["both", "bold_only", "italic_only", "neither"],
         "terminal.font_smoothing" => &["grayscale", "subpixel"],
+        "terminal.provider" => {
+            if cfg!(target_os = "linux") {
+                &["ghostty", "foot"]
+            } else {
+                &["ghostty"]
+            }
+        }
         "notifications.notice_position" => &[
             "top_left",
             "top_center",
@@ -849,5 +860,20 @@ mod tests {
             assert_eq!(value(&restored, &entry.path), entry.default);
         }
         assert_eq!(search("font size")[0].path, "terminal.font_size");
+        assert_eq!(search("provider")[0].path, "terminal.provider");
+        assert_eq!(find("provider").unwrap().section, "Terminal");
+        assert_eq!(find("provider").unwrap().group, "provider");
+        assert!(settings_only("terminal.provider"));
+        assert!(set(&defaults, "terminal.provider", json!("other")).is_err());
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            set(&defaults, "terminal.provider", json!("foot"))
+                .unwrap()
+                .terminal
+                .provider,
+            crate::settings::TerminalProvider::Foot
+        );
+        #[cfg(not(target_os = "linux"))]
+        assert!(set(&defaults, "terminal.provider", json!("foot")).is_err());
     }
 }

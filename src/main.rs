@@ -3,6 +3,10 @@ fn main() {
     if let Some(status) = rexia::rex::askpass::helper() {
         std::process::exit(status);
     }
+    #[cfg(target_os = "linux")]
+    if let Some(status) = rexia::foot::bridge::helper() {
+        std::process::exit(status);
+    }
     if let Err(error) = rexia::app::run() {
         eprintln!("rexia: {error:#}");
         std::process::exit(1);

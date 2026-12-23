@@ -22,7 +22,7 @@ gpui_platform = { package = "gpui-pre-platform", version = "=0.3.12", features =
 gpui_wgpu = { package = "gpui-pre-wgpu", version = "=0.3.12" }
 notify = "8"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-rustix = { version = "1", features = ["net"] }
+rustix = { version = "1", features = ["net", "termios"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

@@ -293,6 +293,8 @@ pub enum PaneCommand {
     },
     Theme(Option<TerminalTheme>),
     DefaultCursor(Option<CursorShape>),
+    /// Forward raw VT output bytes to an external terminal renderer such as `foot --server`.
+    RawTap(Option<flume::Sender<Vec<u8>>>),
     Reconnect,
     Stop,
 }
@@ -341,6 +343,10 @@ impl PaneHandle {
 
     pub fn send(&self, command: PaneCommand) {
         let _ = self.commands.send(command);
+    }
+
+    pub fn set_raw_tap(&self, tap: Option<flume::Sender<Vec<u8>>>) {
+        self.send(PaneCommand::RawTap(tap));
     }
 
     pub fn snapshot(&self) -> PaneModel {
@@ -2152,6 +2158,7 @@ async fn stream(
     let mut visible = true;
     let mut theme: Option<TerminalTheme> = None;
     let mut cursor: Option<CursorShape> = None;
+    let mut raw_tap: Option<flume::Sender<Vec<u8>>> = None;
     let mut failures = 0u32;
     loop {
         let attempt: Result<StreamEnd> = async {
@@ -2179,6 +2186,7 @@ async fn stream(
                 fresh_state.set_local(endpoint.is_local())?;
                 fresh_state.set_local_theme(theme.clone())?;
                 fresh_state.set_default_cursor(cursor)?;
+                fresh_state.set_raw_tap(raw_tap.clone())?;
                 state = Some(fresh_state);
                 welcome = Some(fresh);
                 publish(&|m| {
@@ -2242,6 +2250,7 @@ async fn stream(
                             PaneCommand::Reflow { cols, rows, cell_width, cell_height } => terminal.reflow(cols, rows, cell_width, cell_height)?,
                             PaneCommand::Theme(next) => { theme = next.clone(); terminal.set_local_theme(next)?; }
                             PaneCommand::DefaultCursor(next) => { cursor = next; terminal.set_default_cursor(next)?; }
+                            PaneCommand::RawTap(next) => { raw_tap = next.clone(); terminal.set_raw_tap(next)?; }
                             PaneCommand::Reconnect => return Ok(StreamEnd::Retry),
                             PaneCommand::Stop => return Ok(StreamEnd::Stop),
                         }

@@ -14,7 +14,7 @@ use crate::{
     settings::{
         BlinkSpeed, FadeInactive, FontSmoothing, HighlightAnimation, HighlightColor,
         NoticePosition, PaddingFill, PaneHeaders, PaneStyle, Settings, SidebarBehavior,
-        SidebarEdge, SidebarTabs, StateActivity, TextStyles,
+        SidebarEdge, SidebarTabs, StateActivity, TerminalProvider, TextStyles,
     },
     sound::{self, Cue},
     ui::{
@@ -703,6 +703,7 @@ impl Workspace {
         let inertial_scrolling = terminal.inertial_scrolling;
         let smooth_resizing = terminal.smooth_resizing;
         let anchor = terminal.anchor;
+        let provider = terminal.provider;
         let selection = terminal.selection;
         let cursor_shader = terminal.cursor_shaders.then_some(terminal.cursor_shader);
         let colors = crate::ui::terminal::TextColors {
@@ -724,8 +725,13 @@ impl Workspace {
                 pane.anchor = anchor;
                 pane.selection = selection;
                 pane.cursor_shader = cursor_shader;
+                pane.set_provider(provider, cx);
                 cx.notify();
             });
+        }
+        #[cfg(target_os = "linux")]
+        if provider != crate::settings::TerminalProvider::Foot {
+            crate::foot::stop_shared_server();
         }
         for host in &self.hosts {
             host.handle
@@ -2189,6 +2195,31 @@ impl Workspace {
             "Show the running program and its directory instead of titles that shells set.",
             |s| s.terminal.prefer_generated_titles,
             |s, v| s.terminal.prefer_generated_titles = v,
+            theme,
+            cx,
+        ));
+        groups.push((heading, std::mem::take(&mut rows)));
+        heading = Some("Provider");
+        let providers: &[(TerminalProvider, &'static str)] = if cfg!(target_os = "linux") {
+            &[
+                (TerminalProvider::Ghostty, "Ghostty"),
+                (TerminalProvider::Foot, "Foot"),
+            ]
+        } else {
+            &[(TerminalProvider::Ghostty, "Ghostty")]
+        };
+        let provider_detail = if cfg!(target_os = "linux") {
+            "Ghostty uses built-in ghostty-vt; Foot starts a private foot --server over Wayland and foot's socket protocol."
+        } else {
+            "Terminal provider server (Ghostty). Foot is available on Linux."
+        };
+        rows.push(self.choice_row(
+            "provider",
+            "Provider",
+            provider_detail,
+            providers,
+            t.provider,
+            |s, v| s.terminal.provider = v,
             theme,
             cx,
         ));
